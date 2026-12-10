@@ -1,0 +1,539 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Inkbound — draw your own map</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; font-family: system-ui, sans-serif; }
+  canvas { display: block; }
+
+  #hud {
+    position: fixed; top: 12px; left: 12px; z-index: 5;
+    background: rgba(20, 20, 30, 0.65); color: #fff;
+    padding: 8px 14px; border-radius: 10px; font-size: 15px;
+    pointer-events: none; user-select: none;
+  }
+  #help {
+    position: fixed; bottom: 12px; left: 12px; z-index: 5;
+    background: rgba(20, 20, 30, 0.65); color: #cfd6e4;
+    padding: 8px 14px; border-radius: 10px; font-size: 13px;
+    pointer-events: none; user-select: none;
+  }
+  #clickToPlay {
+    position: fixed; inset: 0; z-index: 4; display: flex;
+    align-items: center; justify-content: center;
+    color: #fff; font-size: 22px; text-shadow: 0 2px 8px rgba(0,0,0,.7);
+    background: rgba(0,0,0,0.15); cursor: pointer;
+  }
+  #win {
+    position: fixed; inset: 0; z-index: 6; display: none;
+    align-items: center; justify-content: center;
+    color: #ffe066; font-size: 42px; font-weight: 700;
+    text-shadow: 0 3px 12px rgba(0,0,0,.8); pointer-events: none;
+  }
+
+  #mapOverlay {
+    position: fixed; inset: 0; z-index: 10; display: none;
+    align-items: center; justify-content: center; gap: 18px;
+    background: rgba(10, 10, 20, 0.55);
+  }
+  #mapPanel { display: flex; flex-direction: column; align-items: center; gap: 10px; }
+  #bigMap {
+    width: min(78vmin, 620px); height: min(78vmin, 620px);
+    border: 10px solid #5b3d21; border-radius: 6px;
+    box-shadow: 0 12px 40px rgba(0,0,0,.6);
+    cursor: crosshair; background: #e8d5a3;
+  }
+  #toolbar { display: flex; gap: 8px; }
+  #toolbar button {
+    font-size: 14px; padding: 7px 14px; border-radius: 8px; border: 2px solid #333;
+    background: #f4ecd8; cursor: pointer;
+  }
+  #toolbar button.active { outline: 3px solid #ffb703; background: #fff3c4; }
+  #mapHint { color: #fff; font-size: 13px; text-shadow: 0 1px 4px rgba(0,0,0,.8); }
+</style>
+</head>
+<body>
+<div id="hud">💎 Gems: <span id="gemCount">0</span> / 8</div>
+<div id="help">WASD move · Shift run · Mouse look · <b>M — map &amp; draw</b> · Click to look around</div>
+<div id="clickToPlay">Click to play</div>
+<div id="win">You found all the gems! 🗺️✨</div>
+
+<div id="mapOverlay">
+  <div id="mapPanel">
+    <canvas id="bigMap" width="512" height="512"></canvas>
+    <div id="toolbar">
+      <button data-tool="ink" data-color="#1a1a1a" class="active">🖋 Ink</button>
+      <button data-tool="ink" data-color="#c1121f">🟥 Red</button>
+      <button data-tool="ink" data-color="#1d4ed8">🟦 Blue</button>
+      <button data-tool="eraser">🧽 Eraser</button>
+      <button id="clearMap">🗑 Clear</button>
+    </div>
+    <div id="mapHint">Draw with the mouse — your marks appear on the map in your hand. Press M or Esc to close.</div>
+  </div>
+</div>
+
+<script type="importmap">
+{ "imports": { "three": "https://unpkg.com/three@0.160.0/build/three.module.js" } }
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+
+/* ---------------- renderer / scene ---------------- */
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x9ed6f2);
+scene.fog = new THREE.Fog(0x9ed6f2, 70, 150);
+
+const camera = new THREE.PerspectiveCamera(60, innerWidth / innerHeight, 0.1, 400);
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+document.body.appendChild(renderer.domElement);
+
+scene.add(new THREE.HemisphereLight(0xbfe3ff, 0x6b8f4e, 0.9));
+const sun = new THREE.DirectionalLight(0xfff2cc, 1.6);
+sun.position.set(40, 60, 25);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.camera.left = -80; sun.shadow.camera.right = 80;
+sun.shadow.camera.top = 80; sun.shadow.camera.bottom = -80;
+sun.shadow.camera.far = 200;
+scene.add(sun);
+
+/* ---------------- world ---------------- */
+const HALF = 60;
+
+const ground = new THREE.Mesh(
+  new THREE.PlaneGeometry(HALF * 2 + 10, HALF * 2 + 10),
+  new THREE.MeshStandardMaterial({ color: 0x74c365 })
+);
+ground.rotation.x = -Math.PI / 2;
+ground.receiveShadow = true;
+scene.add(ground);
+
+// house
+const house = new THREE.Group();
+const walls = new THREE.Mesh(
+  new THREE.BoxGeometry(6, 4, 5),
+  new THREE.MeshStandardMaterial({ color: 0xc9a06a })
+);
+walls.position.y = 2;
+walls.castShadow = true;
+const roof = new THREE.Mesh(
+  new THREE.ConeGeometry(4.8, 3, 4),
+  new THREE.MeshStandardMaterial({ color: 0x8b3a2f })
+);
+roof.position.y = 5.5;
+roof.rotation.y = Math.PI / 4;
+roof.castShadow = true;
+house.add(walls, roof);
+house.position.set(-12, 0, -14);
+scene.add(house);
+
+// lake
+const LAKE = { x: 16, z: 20, r: 7 };
+const lake = new THREE.Mesh(
+  new THREE.CircleGeometry(LAKE.r, 40),
+  new THREE.MeshStandardMaterial({ color: 0x3d7dd8, roughness: 0.15, metalness: 0.1 })
+);
+lake.rotation.x = -Math.PI / 2;
+lake.position.set(LAKE.x, 0.02, LAKE.z);
+scene.add(lake);
+
+// trees & rocks (positions kept so they can be drawn onto the map)
+const treeSpots = [], rockSpots = [];
+function farFromLandmarks(x, z) {
+  const dHouse = Math.hypot(x - house.position.x, z - house.position.z);
+  const dLake = Math.hypot(x - LAKE.x, z - LAKE.z);
+  const dStart = Math.hypot(x, z);
+  return dHouse > 8 && dLake > LAKE.r + 2 && dStart > 5;
+}
+const trunkMat = new THREE.MeshStandardMaterial({ color: 0x7a4f2b });
+const leafMat = new THREE.MeshStandardMaterial({ color: 0x2e7d32 });
+const rockMat = new THREE.MeshStandardMaterial({ color: 0x8d8d8d });
+for (let i = 0; i < 45; i++) {
+  const x = (Math.random() * 2 - 1) * (HALF - 3);
+  const z = (Math.random() * 2 - 1) * (HALF - 3);
+  if (!farFromLandmarks(x, z)) continue;
+  const s = 0.8 + Math.random() * 0.9;
+  const t = new THREE.Group();
+  const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.25, 0.35, 1.6), trunkMat);
+  trunk.position.y = 0.8;
+  const leaves = new THREE.Mesh(new THREE.ConeGeometry(1.4, 3, 8), leafMat);
+  leaves.position.y = 3;
+  trunk.castShadow = leaves.castShadow = true;
+  t.add(trunk, leaves);
+  t.position.set(x, 0, z);
+  t.scale.setScalar(s);
+  scene.add(t);
+  treeSpots.push([x, z]);
+}
+for (let i = 0; i < 10; i++) {
+  const x = (Math.random() * 2 - 1) * (HALF - 3);
+  const z = (Math.random() * 2 - 1) * (HALF - 3);
+  if (!farFromLandmarks(x, z)) continue;
+  const r = new THREE.Mesh(new THREE.DodecahedronGeometry(0.9), rockMat);
+  r.position.set(x, 0.5, z);
+  r.rotation.set(Math.random(), Math.random(), Math.random());
+  r.castShadow = true;
+  scene.add(r);
+  rockSpots.push([x, z]);
+}
+
+// gems (the goal)
+const GEM_SPOTS = [[20,-15],[-25,10],[10,30],[-15,-30],[35,20],[0,-40],[-40,-5],[25,40]];
+const gemMat = new THREE.MeshStandardMaterial({
+  color: 0xffc400, emissive: 0xaa7700, roughness: 0.2, metalness: 0.6
+});
+const gems = GEM_SPOTS.map(([x, z]) => {
+  const g = new THREE.Mesh(new THREE.OctahedronGeometry(0.6), gemMat);
+  g.position.set(x, 1, z);
+  g.castShadow = true;
+  scene.add(g);
+  return g;
+});
+
+/* ---------------- player ---------------- */
+const player = new THREE.Group();
+const body = new THREE.Mesh(
+  new THREE.CapsuleGeometry(0.28, 0.55, 4, 10),
+  new THREE.MeshStandardMaterial({ color: 0xe67e22 })
+);
+body.position.y = 0.85;
+body.castShadow = true;
+const head = new THREE.Mesh(
+  new THREE.SphereGeometry(0.24, 16, 12),
+  new THREE.MeshStandardMaterial({ color: 0xf1c27d })
+);
+head.position.y = 1.45;
+head.castShadow = true;
+const armMat = new THREE.MeshStandardMaterial({ color: 0xd35400 });
+const leftArm = new THREE.Group();
+const laMesh = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.5, 0.12), armMat);
+laMesh.position.y = -0.25; laMesh.castShadow = true;
+leftArm.add(laMesh);
+leftArm.position.set(-0.34, 1.2, 0);
+const rightArm = new THREE.Group();
+const raMesh = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.5, 0.12), armMat);
+raMesh.position.y = -0.22; raMesh.castShadow = true;
+rightArm.add(raMesh);
+rightArm.position.set(0.34, 1.2, 0.05);
+rightArm.rotation.x = -1.1;
+const legs = new THREE.Mesh(
+  new THREE.CylinderGeometry(0.22, 0.26, 0.5, 10),
+  new THREE.MeshStandardMaterial({ color: 0x34495e })
+);
+legs.position.y = 0.25;
+legs.castShadow = true;
+player.add(body, head, leftArm, rightArm, legs);
+
+/* ---------------- the map (canvas texture) ---------------- */
+const MAP = 512;
+const bgCanvas = Object.assign(document.createElement('canvas'), { width: MAP, height: MAP });
+const inkCanvas = Object.assign(document.createElement('canvas'), { width: MAP, height: MAP });
+const compCanvas = Object.assign(document.createElement('canvas'), { width: MAP, height: MAP });
+const bgCtx = bgCanvas.getContext('2d');
+const inkCtx = inkCanvas.getContext('2d');
+const compCtx = compCanvas.getContext('2d');
+const bigMap = document.getElementById('bigMap');
+const bigCtx = bigMap.getContext('2d');
+
+const mapTexture = new THREE.CanvasTexture(compCanvas);
+mapTexture.colorSpace = THREE.SRGBColorSpace;
+mapTexture.anisotropy = 4;
+
+// the map the character holds in hand
+const handMap = new THREE.Mesh(
+  new THREE.PlaneGeometry(0.55, 0.72),
+  new THREE.MeshStandardMaterial({ map: mapTexture, side: THREE.DoubleSide, roughness: 0.9 })
+);
+handMap.position.set(0.3, 0.95, 0.38);
+handMap.rotation.set(-0.85, -0.12, 0.08);
+player.add(handMap);
+scene.add(player);
+
+function w2m(x, z) {
+  return [(x + HALF) / (2 * HALF) * MAP, (z + HALF) / (2 * HALF) * MAP];
+}
+
+function drawMapBase() {
+  const c = bgCtx;
+  c.fillStyle = '#e8d5a3';
+  c.fillRect(0, 0, MAP, MAP);
+  // parchment blotches
+  c.fillStyle = 'rgba(160,130,80,0.12)';
+  for (let i = 0; i < 30; i++) {
+    c.beginPath();
+    c.arc(Math.random() * MAP, Math.random() * MAP, 10 + Math.random() * 30, 0, 7);
+    c.fill();
+  }
+  // grid
+  c.strokeStyle = 'rgba(120,90,50,0.25)';
+  c.lineWidth = 1;
+  for (let i = 1; i < 6; i++) {
+    c.beginPath(); c.moveTo(i * MAP / 6, 0); c.lineTo(i * MAP / 6, MAP); c.stroke();
+    c.beginPath(); c.moveTo(0, i * MAP / 6); c.lineTo(MAP, i * MAP / 6); c.stroke();
+  }
+  // border
+  c.strokeStyle = '#5b3d21';
+  c.lineWidth = 8;
+  c.strokeRect(4, 4, MAP - 8, MAP - 8);
+  // house
+  const [hx, hz] = w2m(house.position.x, house.position.z);
+  c.fillStyle = '#8b3a2f';
+  c.fillRect(hx - 9, hz - 8, 18, 16);
+  c.strokeStyle = '#3a1a12'; c.lineWidth = 2;
+  c.strokeRect(hx - 9, hz - 8, 18, 16);
+  // lake
+  const [lx, lz] = w2m(LAKE.x, LAKE.z);
+  c.fillStyle = '#3d7dd8';
+  c.beginPath();
+  c.arc(lx, lz, LAKE.r / (2 * HALF) * MAP, 0, 7);
+  c.fill();
+  c.strokeStyle = '#1d4a8f'; c.lineWidth = 2; c.stroke();
+  // trees & rocks
+  c.fillStyle = '#2e7d32';
+  for (const [x, z] of treeSpots) {
+    const [px, pz] = w2m(x, z);
+    c.beginPath(); c.arc(px, pz, 2.6, 0, 7); c.fill();
+  }
+  c.fillStyle = '#777';
+  for (const [x, z] of rockSpots) {
+    const [px, pz] = w2m(x, z);
+    c.beginPath(); c.arc(px, pz, 2.2, 0, 7); c.fill();
+  }
+  // gems as faint ? marks
+  c.fillStyle = 'rgba(200,140,0,0.85)';
+  c.font = 'bold 13px sans-serif';
+  c.textAlign = 'center'; c.textBaseline = 'middle';
+  for (const [x, z] of GEM_SPOTS) {
+    const [px, pz] = w2m(x, z);
+    c.fillText('?', px, pz);
+  }
+  // compass
+  c.fillStyle = '#5b3d21';
+  c.font = 'bold 16px serif';
+  c.fillText('N', MAP - 26, 26);
+  c.beginPath();
+  c.moveTo(MAP - 26, 34); c.lineTo(MAP - 21, 48); c.lineTo(MAP - 31, 48);
+  c.closePath(); c.fill();
+  c.fillStyle = '#6b4f2a';
+  c.font = '14px serif';
+  c.fillText('~ Inkbound ~', MAP / 2, 22);
+}
+drawMapBase();
+
+function updateComposite(yaw) {
+  compCtx.clearRect(0, 0, MAP, MAP);
+  compCtx.drawImage(bgCanvas, 0, 0);
+  compCtx.drawImage(inkCanvas, 0, 0);
+  // player marker
+  const [px, pz] = w2m(player.position.x, player.position.z);
+  const a = Math.atan2(-Math.cos(yaw), -Math.sin(yaw));
+  compCtx.save();
+  compCtx.translate(px, pz);
+  compCtx.rotate(a + Math.PI / 2);
+  compCtx.fillStyle = '#1e90ff';
+  compCtx.strokeStyle = '#fff';
+  compCtx.lineWidth = 1.5;
+  compCtx.beginPath();
+  compCtx.moveTo(0, -7); compCtx.lineTo(5, 6); compCtx.lineTo(-5, 6);
+  compCtx.closePath();
+  compCtx.fill(); compCtx.stroke();
+  compCtx.restore();
+  mapTexture.needsUpdate = true;
+  bigCtx.clearRect(0, 0, MAP, MAP);
+  bigCtx.drawImage(compCanvas, 0, 0);
+}
+
+/* ---------------- input & controls ---------------- */
+let yaw = 0, pitch = 0.42;
+const keys = {};
+let mapOpen = false;
+let gemCount = 0;
+
+const overlay = document.getElementById('mapOverlay');
+const clickToPlay = document.getElementById('clickToPlay');
+const winBanner = document.getElementById('win');
+
+function openMap() {
+  mapOpen = true;
+  overlay.style.display = 'flex';
+  document.exitPointerLock?.();
+  clickToPlay.style.display = 'none';
+}
+function closeMap() {
+  mapOpen = false;
+  overlay.style.display = 'none';
+}
+function toggleMap() { mapOpen ? closeMap() : openMap(); }
+
+addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (e.code === 'KeyM') toggleMap();
+  if (e.code === 'Escape' && mapOpen) closeMap();
+  if (e.code === 'KeyM' || e.code === 'Space') e.preventDefault();
+});
+addEventListener('keyup', e => { keys[e.code] = false; });
+
+clickToPlay.addEventListener('click', () => renderer.domElement.requestPointerLock());
+renderer.domElement.addEventListener('click', () => {
+  if (!mapOpen && document.pointerLockElement !== renderer.domElement) {
+    renderer.domElement.requestPointerLock();
+  }
+});
+document.addEventListener('pointerlockchange', () => {
+  clickToPlay.style.display =
+    (!mapOpen && document.pointerLockElement !== renderer.domElement) ? 'flex' : 'none';
+});
+addEventListener('mousemove', e => {
+  if (document.pointerLockElement === renderer.domElement && !mapOpen) {
+    yaw -= e.movementX * 0.003;
+    pitch = THREE.MathUtils.clamp(pitch + e.movementY * 0.0025, 0.05, 1.25);
+  }
+});
+
+/* drawing on the big map */
+let tool = 'ink';
+let inkColor = '#1a1a1a';
+let drawing = false;
+let lastX = 0, lastY = 0;
+
+document.querySelectorAll('#toolbar button[data-tool]').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('#toolbar button[data-tool]').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    tool = btn.dataset.tool;
+    inkColor = btn.dataset.color || inkColor;
+  });
+});
+document.getElementById('clearMap').addEventListener('click', () => {
+  inkCtx.clearRect(0, 0, MAP, MAP);
+});
+
+function mapCoords(e) {
+  const r = bigMap.getBoundingClientRect();
+  return [(e.clientX - r.left) / r.width * MAP, (e.clientY - r.top) / r.height * MAP];
+}
+bigMap.addEventListener('pointerdown', e => {
+  drawing = true;
+  [lastX, lastY] = mapCoords(e);
+  bigMap.setPointerCapture(e.pointerId);
+});
+bigMap.addEventListener('pointermove', e => {
+  if (!drawing) return;
+  const [x, y] = mapCoords(e);
+  inkCtx.save();
+  if (tool === 'eraser') {
+    inkCtx.globalCompositeOperation = 'destination-out';
+    inkCtx.lineWidth = 16;
+  } else {
+    inkCtx.strokeStyle = inkColor;
+    inkCtx.lineWidth = 3.5;
+  }
+  inkCtx.lineCap = 'round';
+  inkCtx.lineJoin = 'round';
+  inkCtx.beginPath();
+  inkCtx.moveTo(lastX, lastY);
+  inkCtx.lineTo(x, y);
+  inkCtx.stroke();
+  inkCtx.restore();
+  lastX = x; lastY = y;
+});
+addEventListener('pointerup', () => { drawing = false; });
+
+/* ---------------- audio blip ---------------- */
+let audioCtx = null;
+function blip(freq = 880) {
+  try {
+    audioCtx ||= new (window.AudioContext || window.webkitAudioContext)();
+    const o = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    o.frequency.value = freq;
+    g.gain.setValueAtTime(0.12, audioCtx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.25);
+    o.connect(g).connect(audioCtx.destination);
+    o.start();
+    o.stop(audioCtx.currentTime + 0.26);
+  } catch {}
+}
+
+/* ---------------- game loop ---------------- */
+const clock = new THREE.Clock();
+const hudCount = document.getElementById('gemCount');
+const CAM_DIST = 7;
+
+function animate() {
+  requestAnimationFrame(animate);
+  const dt = Math.min(clock.getDelta(), 0.05);
+  const t = clock.elapsedTime;
+
+  // movement
+  let mx = 0, mz = 0;
+  if (keys.KeyW) mz += 1;
+  if (keys.KeyS) mz -= 1;
+  if (keys.KeyA) mx -= 1;
+  if (keys.KeyD) mx += 1;
+  const moving = mx !== 0 || mz !== 0;
+  if (moving) {
+    const len = Math.hypot(mx, mz);
+    mx /= len; mz /= len;
+    const speed = (keys.ShiftLeft || keys.ShiftRight) ? 13 : 7.5;
+    const fx = -Math.sin(yaw), fz = -Math.cos(yaw);
+    const rx = -fz, rz = fx;
+    player.position.x += (fx * mz + rx * mx) * speed * dt;
+    player.position.z += (fz * mz + rz * mx) * speed * dt;
+    player.position.x = THREE.MathUtils.clamp(player.position.x, -HALF + 1, HALF - 1);
+    player.position.z = THREE.MathUtils.clamp(player.position.z, -HALF + 1, HALF - 1);
+    player.position.y = Math.abs(Math.sin(t * 10)) * 0.07;
+    leftArm.rotation.x = Math.sin(t * 10) * 0.5;
+  } else {
+    player.position.y = THREE.MathUtils.lerp(player.position.y, 0, 0.2);
+    leftArm.rotation.x = THREE.MathUtils.lerp(leftArm.rotation.x, 0, 0.2);
+  }
+  player.rotation.y = yaw + Math.PI;
+
+  // gems
+  for (let i = gems.length - 1; i >= 0; i--) {
+    const g = gems[i];
+    g.rotation.y += dt * 2;
+    g.position.y = 1 + Math.sin(t * 3 + i) * 0.2;
+    if (g.position.distanceTo(player.position) < 1.7) {
+      scene.remove(g);
+      gems.splice(i, 1);
+      gemCount++;
+      hudCount.textContent = gemCount;
+      blip(660 + gemCount * 60);
+      if (gemCount === GEM_SPOTS.length) {
+        winBanner.style.display = 'flex';
+        blip(1320);
+      }
+    }
+  }
+
+  // camera follows behind the player
+  const horiz = Math.cos(pitch) * CAM_DIST;
+  camera.position.set(
+    player.position.x + Math.sin(yaw) * horiz,
+    player.position.y + 1.5 + Math.sin(pitch) * CAM_DIST,
+    player.position.z + Math.cos(yaw) * horiz
+  );
+  camera.lookAt(player.position.x, player.position.y + 1.4, player.position.z);
+
+  updateComposite(yaw);
+  renderer.render(scene, camera);
+}
+animate();
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+</script>
+</body>
+</html>
